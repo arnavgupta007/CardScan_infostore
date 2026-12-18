@@ -1,0 +1,451 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../features/history/history_providers.dart';
+import '../../models/business_card.dart';
+import '../../services/card_parser.dart';
+import '../../services/local_db.dart';
+import '../../services/ocr_service.dart';
+import 'review_validation.dart';
+
+class ReviewScreen extends ConsumerStatefulWidget {
+  const ReviewScreen({
+    super.key,
+    required this.parsedCard,
+    required this.ocrResult,
+    required this.imagePaths,
+  });
+
+  final ParsedCard parsedCard;
+  final OcrResult ocrResult;
+  final List<String> imagePaths;
+
+  @override
+  ConsumerState<ReviewScreen> createState() => _ReviewScreenState();
+}
+
+class _ReviewScreenState extends ConsumerState<ReviewScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final Map<String, TextEditingController> _controllers = {};
+  final Map<String, FocusNode> _focusNodes = {};
+  final Set<String> _editedFields = {};
+  String? _focusedField;
+  bool _saving = false;
+  bool _allowPop = false;
+
+  static const _fieldNames = [
+    'name',
+    'designation',
+    'company',
+    'phone',
+    'email',
+    'website',
+    'address',
+    'notes',
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    final card = widget.parsedCard.card;
+    final values = {
+      'name': card.name,
+      'designation': card.designation,
+      'company': card.company,
+      'phone': card.phone,
+      'email': card.email,
+      'website': card.website,
+      'address': card.address,
+      'notes': card.notes,
+    };
+    for (final field in _fieldNames) {
+      final node = FocusNode();
+      node.addListener(() {
+        if (node.hasFocus) _focusedField = field;
+      });
+      _focusNodes[field] = node;
+      _controllers[field] = TextEditingController(text: values[field]);
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final controller in _controllers.values) {
+      controller.dispose();
+    }
+    for (final node in _focusNodes.values) {
+      node.dispose();
+    }
+    super.dispose();
+  }
+
+  bool get _isDirty => _fieldNames.any(
+    (field) => _controllers[field]!.text != _originalValue(field),
+  );
+
+  String _originalValue(String field) {
+    final card = widget.parsedCard.card;
+    return switch (field) {
+      'name' => card.name,
+      'designation' => card.designation,
+      'company' => card.company,
+      'phone' => card.phone,
+      'email' => card.email,
+      'website' => card.website,
+      'address' => card.address,
+      _ => card.notes,
+    };
+  }
+
+  bool get _valid => ReviewValidation.isValid(
+    name: _controllers['name']!.text,
+    company: _controllers['company']!.text,
+    phone: _controllers['phone']!.text,
+    email: _controllers['email']!.text,
+  );
+
+  Future<bool> _confirmLeave({required bool discard}) async {
+    return await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(
+              discard ? 'Discard this card?' : 'Leave without saving?',
+            ),
+            content: const Text('Your edits will be lost.'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Keep editing'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(discard ? 'Discard' : 'Leave'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
+  Future<void> _discard() async {
+    if (!await _confirmLeave(discard: true) || !mounted) return;
+    _allowPop = true;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+  }
+
+  Future<void> _save() async {
+    if (!_valid || _saving) return;
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    setState(() => _saving = true);
+    final card = BusinessCard(
+      name: _controllers['name']!.text.trim(),
+      designation: _controllers['designation']!.text.trim(),
+      company: _controllers['company']!.text.trim(),
+      phone: _controllers['phone']!.text.trim(),
+      email: _controllers['email']!.text.trim(),
+      website: _controllers['website']!.text.trim(),
+      address: _controllers['address']!.text.trim(),
+      notes: _controllers['notes']!.text.trim(),
+      scannedAt: widget.parsedCard.card.scannedAt,
+    );
+    try {
+      await LocalDb.instance.insert(card);
+      ref.invalidate(savedCardsProvider);
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      _allowPop = true;
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Card saved successfully.')),
+      );
+    } catch (_) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('The card could not be saved. Please try again.'),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _showRawText() async {
+    final lines = widget.ocrResult.lines;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * .7,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  'Raw text — tap a line to fill the focused field',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              Expanded(
+                child: lines.isEmpty
+                    ? ListView(
+                        children: widget.ocrResult.fullText
+                            .split('\n')
+                            .where((line) => line.trim().isNotEmpty)
+                            .map(
+                              (line) => ListTile(
+                                title: Text(line),
+                                onTap: () => _copyRawLine(context, line),
+                              ),
+                            )
+                            .toList(),
+                      )
+                    : ListView.builder(
+                        itemCount: lines.length,
+                        itemBuilder: (context, index) {
+                          final line = lines[index];
+                          return ListTile(
+                            leading: Text(
+                              line.imageIndex == 0 ? 'Front' : 'Back',
+                            ),
+                            title: Text(line.text),
+                            onTap: () => _copyRawLine(context, line.text),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _copyRawLine(BuildContext sheetContext, String text) {
+    final field = _focusedField;
+    if (field == null) {
+      Navigator.pop(sheetContext);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Tap a field first, then choose a raw line.'),
+        ),
+      );
+      return;
+    }
+    _controllers[field]!.text = text;
+    setState(() => _editedFields.add(field));
+    _formKey.currentState?.validate();
+    Navigator.pop(sheetContext);
+  }
+
+  Future<void> _zoomImage(String path) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => Scaffold(
+          appBar: AppBar(),
+          body: Center(
+            child: InteractiveViewer(
+              child: Image.file(File(path), fit: BoxFit.contain),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: _allowPop || !_isDirty,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (!didPop && !_allowPop) {
+          if (await _confirmLeave(discard: false) && context.mounted) {
+            _allowPop = true;
+            Navigator.of(context).pop();
+          }
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Review card')),
+        body: Form(
+          key: _formKey,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            children: [
+              _imageStrip(),
+              const SizedBox(height: 20),
+              _field(
+                'name',
+                'Name',
+                textCapitalization: TextCapitalization.words,
+                validator: (_) => ReviewValidation.validateIdentity(
+                  _controllers['name']!.text,
+                  _controllers['company']!.text,
+                ),
+              ),
+              _field(
+                'designation',
+                'Designation',
+                textCapitalization: TextCapitalization.words,
+              ),
+              _field(
+                'company',
+                'Company',
+                textCapitalization: TextCapitalization.words,
+                validator: (_) => ReviewValidation.validateIdentity(
+                  _controllers['name']!.text,
+                  _controllers['company']!.text,
+                ),
+              ),
+              _field(
+                'phone',
+                'Phone',
+                keyboardType: TextInputType.phone,
+                validator: (value) =>
+                    ReviewValidation.validatePhone(value ?? ''),
+                warning: ReviewValidation.phoneWarning(
+                  _controllers['phone']!.text,
+                ),
+              ),
+              _field(
+                'email',
+                'Email',
+                keyboardType: TextInputType.emailAddress,
+                validator: (value) =>
+                    ReviewValidation.validateEmail(value ?? ''),
+              ),
+              _field(
+                'website',
+                'Website',
+                keyboardType: TextInputType.url,
+                textCapitalization: TextCapitalization.none,
+              ),
+              _field(
+                'address',
+                'Address',
+                maxLines: 3,
+                keyboardType: TextInputType.streetAddress,
+                textCapitalization: TextCapitalization.sentences,
+              ),
+              _field(
+                'notes',
+                'Notes',
+                maxLines: 3,
+                textCapitalization: TextCapitalization.sentences,
+              ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: _showRawText,
+                  icon: const Icon(Icons.text_snippet_outlined),
+                  label: const Text('Raw text'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              FilledButton(
+                onPressed: _valid && !_saving ? _save : null,
+                child: _saving
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('Save'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton(onPressed: _discard, child: const Text('Discard')),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _imageStrip() => SizedBox(
+    height: 118,
+    child: ListView.separated(
+      scrollDirection: Axis.horizontal,
+      itemCount: widget.imagePaths.length,
+      separatorBuilder: (_, _) => const SizedBox(width: 12),
+      itemBuilder: (context, index) {
+        final path = widget.imagePaths[index];
+        return InkWell(
+          onTap: () => _zoomImage(path),
+          child: Column(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Image.file(
+                  File(path),
+                  width: 138,
+                  height: 88,
+                  fit: BoxFit.cover,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(index == 0 ? 'Front · tap to zoom' : 'Back · tap to zoom'),
+            ],
+          ),
+        );
+      },
+    ),
+  );
+
+  Widget _field(
+    String keyName,
+    String label, {
+    TextInputType? keyboardType,
+    TextCapitalization textCapitalization = TextCapitalization.sentences,
+    int maxLines = 1,
+    String? Function(String?)? validator,
+    String? warning,
+  }) {
+    final lowConfidence =
+        widget.parsedCard.confidence[keyName] == false &&
+        !_editedFields.contains(keyName);
+    final color = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: TextFormField(
+        controller: _controllers[keyName],
+        focusNode: _focusNodes[keyName],
+        keyboardType:
+            keyboardType ??
+            (maxLines > 1 ? TextInputType.multiline : TextInputType.text),
+        textCapitalization: textCapitalization,
+        maxLines: maxLines,
+        validator: validator,
+        onChanged: (_) {
+          setState(() => _editedFields.add(keyName));
+          _formKey.currentState?.validate();
+        },
+        decoration: InputDecoration(
+          labelText: label,
+          helperText: warning ?? (lowConfidence ? 'Please check' : null),
+          helperStyle: TextStyle(
+            color: warning != null ? color.tertiary : Colors.deepOrange,
+          ),
+          enabledBorder: lowConfidence
+              ? OutlineInputBorder(
+                  borderSide: const BorderSide(color: Colors.deepOrange),
+                  borderRadius: BorderRadius.circular(12),
+                )
+              : null,
+          focusedBorder: lowConfidence
+              ? OutlineInputBorder(
+                  borderSide: const BorderSide(
+                    color: Colors.deepOrange,
+                    width: 2,
+                  ),
+                  borderRadius: BorderRadius.circular(12),
+                )
+              : null,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+        ),
+      ),
+    );
+  }
+}

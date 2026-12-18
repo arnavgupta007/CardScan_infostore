@@ -6,24 +6,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../services/image_service.dart';
-
-/// Up to two selected image paths: front first, then optional back.
-final capturedImageProvider =
-    NotifierProvider<CapturedImagesNotifier, List<String>>(
-  CapturedImagesNotifier.new,
-);
-
-class CapturedImagesNotifier extends Notifier<List<String>> {
-  @override
-  List<String> build() => const [];
-
-  void add(String path) {
-    if (state.length >= 2) return;
-    state = [...state, path];
-  }
-
-  void clear() => state = const [];
-}
+import 'ocr_loading_screen.dart';
+import 'scan_providers.dart';
 
 class ScanScreen extends ConsumerStatefulWidget {
   const ScanScreen({super.key});
@@ -62,7 +46,9 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
 
     switch (result.issue) {
       case ImagePickIssue.permissionDenied:
-        _showMessage('Camera permission was denied. You can allow it and try again.');
+        _showMessage(
+          'Camera permission was denied. You can allow it and try again.',
+        );
         break;
       case ImagePickIssue.permissionPermanentlyDenied:
         _showSettingsMessage();
@@ -71,7 +57,9 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
         _showMessage('The image could not be opened. Please try again.');
         break;
       case null:
-        _showMessage('No photo selected. You can try again whenever you’re ready.');
+        _showMessage(
+          'No photo selected. You can try again whenever you’re ready.',
+        );
         break;
     }
   }
@@ -93,7 +81,10 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
   }
 
   void _finish() {
-    Navigator.of(context).pop();
+    ref.invalidate(ocrResultProvider);
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute<void>(builder: (_) => const OcrLoadingScreen()));
   }
 
   void _showMessage(String message) {
@@ -140,10 +131,7 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Scan Card')),
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: content,
-        ),
+        child: Padding(padding: const EdgeInsets.all(24), child: content),
       ),
     );
   }
@@ -212,7 +200,9 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
               File(_previewFile!.path),
               fit: BoxFit.contain,
               errorBuilder: (context, error, stackTrace) => const Center(
-                child: Text('This image can’t be previewed. Please choose another.'),
+                child: Text(
+                  'This image can’t be previewed. Please choose another.',
+                ),
               ),
             ),
           ),
@@ -265,10 +255,7 @@ class _ScanScreenState extends ConsumerState<ScanScreen> {
                 label: const Text('Add back side'),
               ),
             if (!hasBackImage) const SizedBox(height: 10),
-            FilledButton(
-              onPressed: _finish,
-              child: const Text('Done'),
-            ),
+            FilledButton(onPressed: _finish, child: const Text('Extract text')),
           ],
         ),
       ),

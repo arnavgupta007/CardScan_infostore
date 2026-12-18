@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'features/history/history_screen.dart';
+import 'features/scan/scan_providers.dart';
 import 'features/scan/scan_screen.dart';
 
 void main() {
@@ -71,13 +73,21 @@ class HomeScreen extends ConsumerWidget {
                 onPressed: () {
                   ref.read(capturedImageProvider.notifier).clear();
                   Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => const ScanScreen(),
-                    ),
+                    MaterialPageRoute<void>(builder: (_) => const ScanScreen()),
                   );
                 },
                 icon: const Icon(Icons.document_scanner_outlined),
                 label: const Text('Scan Card'),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const HistoryScreen(),
+                  ),
+                ),
+                icon: const Icon(Icons.folder_open_outlined),
+                label: const Text('Saved cards'),
               ),
             ],
           ),
